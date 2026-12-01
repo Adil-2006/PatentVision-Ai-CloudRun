@@ -85,14 +85,59 @@ def _refine_hand_boundary(
     return refined if refined.any() else non_skin_fg
 
 
-def exclude_hands_from_mask(bgr: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, bool]:
-    """Remove border-connected human hands/fingers from a foreground mask while preserving the product.
+def _repair_hand_occlusion(mask: np.ndarray, hand_scar: np.ndarray) -> np.ndarray:
+    """Repair concave edge bites left where removed fingers occluded a smooth outer rim."""
+    if not mask.any() or not hand_scar.any():
+        return mask
+    h, w = mask.shape
+    scar_zone = cv2.dilate(hand_scar, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    repaired = mask.copy()
+    for c in cnts:
+        if len(c) < 10:
+            continue
+        hull_idx = cv2.convexHull(c, returnPoints=False)
+        if hull_idx is None or len(hull_idx) < 3:
+            continue
+        try:
+            defects = cv2.convexityDefects(c, hull_idx)
+        except cv2.error:
+            continue
+        if defects is None:
+            continue
+        perim = float(cv2.arcLength(c, True))
+        pts = c.reshape(-1, 2)
+        max_chord = max(160.0, 0.25 * min(h, w))
+        for s_i, e_i, _f_i, depth_fp in defects.reshape(-1, 4):
+            depth = depth_fp / 256.0
+            if depth < 8.0:
+                continue
+            arc = pts[s_i : e_i + 1] if s_i <= e_i else np.vstack([pts[s_i:], pts[: e_i + 1]])
+            if len(arc) < 3:
+                continue
+            arc_len = float(cv2.arcLength(arc.astype(np.float32), False))
+            chord_len = float(np.linalg.norm(pts[s_i] - pts[e_i]))
+            if arc_len > 0.22 * perim or chord_len > max_chord:
+                continue
+            on_scar = sum(
+                1 for px, py in arc if scar_zone[min(int(py), h - 1), min(int(px), w - 1)] > 0
+            )
+            if on_scar / max(1, len(arc)) >= 0.40:
+                cv2.fillPoly(repaired, [arc.astype(np.int32)], 255)
+    return repaired
 
-    Returns (cleaned_mask, hand_removed).
+
+def exclude_hands_with_mask(
+    bgr: np.ndarray, mask: np.ndarray, *, allow_periphery: bool = False
+) -> tuple[np.ndarray, bool, np.ndarray]:
+    """Remove border/periphery-anchored human hands from a foreground mask while preserving the product.
+
+    Returns (cleaned_mask, hand_removed, removed_skin_mask).
     """
+    empty_hand = np.zeros_like(mask)
     fg_pixels = int(np.count_nonzero(mask))
     if fg_pixels == 0:
-        return mask, False
+        return mask, False, empty_hand
 
     h, w = mask.shape
     border_margin = max(16, int(0.03 * min(h, w)))
@@ -102,11 +147,10 @@ def exclude_hands_from_mask(bgr: np.ndarray, mask: np.ndarray) -> tuple[np.ndarr
     border_band[:, :border_margin] = True
     border_band[:, -border_margin:] = True
 
-    # Fast exit if mask does not come near any image border
-    if not np.any((mask > 0) & border_band):
-        return mask, False
+    if not allow_periphery and not np.any((mask > 0) & border_band):
+        return mask, False, empty_hand
 
-    # Run skin/hand detection at <=640px for 4x faster processing with identical spatial accuracy
+    # Run skin/hand detection at <=640px for fast processing with identical spatial accuracy
     det_scale = min(1.0, 640.0 / max(h, w))
     if det_scale < 1.0:
         dw, dh = max(1, round(w * det_scale)), max(1, round(h * det_scale))
@@ -118,33 +162,41 @@ def exclude_hands_from_mask(bgr: np.ndarray, mask: np.ndarray) -> tuple[np.ndarr
     else:
         bgr_s, mask_s, bb_s = bgr, mask, border_band
 
+    if allow_periphery:
+        # For transparent cutouts whose hand may not touch canvas borders, anchor to outer mask rim
+        periph_erode = cv2.erode(mask_s, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+        bb_s = bb_s | ((mask_s > 0) & (periph_erode == 0))
+
     skin_s = detect_skin_pixels(bgr_s)
     skin_in_fg_s = cv2.bitwise_and(skin_s, mask_s)
     if not skin_in_fg_s.any():
-        return mask, False
+        return mask, False, empty_hand
 
     skin_core_s = cv2.erode(skin_in_fg_s, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     if not skin_core_s.any():
-        return mask, False
+        return mask, False, empty_hand
 
+    fg_s_pixels = int(np.count_nonzero(mask_s))
     n_s, labels_s, stats_s, _ = cv2.connectedComponentsWithStats(skin_core_s, connectivity=8)
     border_hand_s = np.zeros_like(mask_s)
     for i in range(1, n_s):
-        if stats_s[i, cv2.CC_STAT_AREA] < 25:
+        area_i = int(stats_s[i, cv2.CC_STAT_AREA])
+        if area_i < 25:
+            continue
+        if allow_periphery and area_i > 0.30 * fg_s_pixels:
             continue
         comp = labels_s == i
         if np.any(comp & bb_s):
             border_hand_s[comp] = 255
 
     if not border_hand_s.any():
-        return mask, False
+        return mask, False, empty_hand
 
     border_hand_s = cv2.dilate(border_hand_s, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
     border_hand_s = cv2.bitwise_and(border_hand_s, skin_in_fg_s)
 
-    fg_s_pixels = int(np.count_nonzero(mask_s))
     if int(np.count_nonzero(border_hand_s)) < max(40, int(0.003 * fg_s_pixels)):
-        return mask, False
+        return mask, False, empty_hand
 
     near_hand_s = cv2.dilate(border_hand_s, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
     n_all, labels_all, stats_all, _ = cv2.connectedComponentsWithStats(skin_in_fg_s, connectivity=8)
@@ -178,13 +230,13 @@ def exclude_hands_from_mask(bgr: np.ndarray, mask: np.ndarray) -> tuple[np.ndarr
     )
     border_hand = cv2.bitwise_and(border_hand, mask)
 
-    hand_area = int(np.count_nonzero(border_hand))
     non_skin_fg = cv2.bitwise_and(mask, cv2.bitwise_not(border_hand))
     non_skin_area = int(np.count_nonzero(non_skin_fg))
 
     # Safeguard: do not remove a skin/tan-colored product itself (must have a substantial color-distinct product)
-    if non_skin_area < 0.25 * fg_pixels:
-        return mask, False
+    min_non_skin_frac = 0.45 if allow_periphery else 0.25
+    if non_skin_area < min_non_skin_frac * fg_pixels:
+        return mask, False, empty_hand
 
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
     hand_lab = np.median(lab[border_hand > 0], axis=0)
@@ -192,22 +244,34 @@ def exclude_hands_from_mask(bgr: np.ndarray, mask: np.ndarray) -> tuple[np.ndarr
     core_mask = core_erode if core_erode.any() else non_skin_fg
     prod_lab = np.median(lab[core_mask > 0], axis=0)
     color_sep = float(np.linalg.norm(hand_lab - prod_lab))
-    if color_sep < 14.0:
-        return mask, False
+    min_sep = 18.0 if allow_periphery else 14.0
+    if color_sep < min_sep or (allow_periphery and float(hand_lab[1]) < 134.0):
+        return mask, False, empty_hand
 
     refined = _refine_hand_boundary(bgr, mask, non_skin_fg, border_hand)
 
-    # Smooth away any narrow residual finger-indentation spikes along the hand-cut boundary
-    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    refined = cv2.morphologyEx(refined, cv2.MORPH_OPEN, k_open)
+    # Smooth residual finger-indentation spikes ONLY within the local hand-scar neighborhood
+    hand_zone = cv2.dilate(border_hand, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    opened = cv2.morphologyEx(refined, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    refined = np.where(hand_zone > 0, opened, refined).astype(np.uint8)
+
     n_p, labels_p, stats_p, _ = cv2.connectedComponentsWithStats(refined, connectivity=8)
     if n_p > 2:
         max_a = float(stats_p[1:, cv2.CC_STAT_AREA].max())
-        keep = [i for i in range(1, n_p) if stats_p[i, cv2.CC_STAT_AREA] >= 0.10 * max_a]
+        keep = [i for i in range(1, n_p) if stats_p[i, cv2.CC_STAT_AREA] >= 0.05 * max_a]
         cleaned = np.zeros_like(refined)
         cleaned[np.isin(labels_p, keep)] = 255
         refined = cleaned
 
     if not refined.any():
-        return mask, False
-    return refined, True
+        return mask, False, empty_hand
+
+    removed_scar = cv2.subtract(mask, refined)
+    refined = _repair_hand_occlusion(refined, removed_scar)
+    return refined, True, cv2.bitwise_or(border_hand, removed_scar)
+
+
+def exclude_hands_from_mask(bgr: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Remove border-connected human hands/fingers from a foreground mask while preserving the product."""
+    cleaned, removed, _ = exclude_hands_with_mask(bgr, mask, allow_periphery=False)
+    return cleaned, removed

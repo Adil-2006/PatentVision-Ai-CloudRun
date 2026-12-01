@@ -51,12 +51,12 @@ def clean_mask(mask: np.ndarray, gap_px: int, keep_openings: bool = False) -> np
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, ellipse(3))
     m = select_product_components(m, gap_px)
     m = fill_small_holes(m, hole_ratio(keep_openings) * np.count_nonzero(m))
-    # Drop small disconnected noise specks (< 5% of primary product)
+    # Drop tiny disconnected noise specks (< 1.5% of primary product; preserve handles/spouts)
     n_c, labels_c, stats_c, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
     if n_c > 2:
         areas = stats_c[1:, cv2.CC_STAT_AREA]
         max_a = float(areas.max())
-        keep_labels = [i for i in range(1, n_c) if stats_c[i, cv2.CC_STAT_AREA] >= 0.05 * max_a]
+        keep_labels = [i for i in range(1, n_c) if stats_c[i, cv2.CC_STAT_AREA] >= 0.015 * max_a]
         m = np.where(np.isin(labels_c, keep_labels), 255, 0).astype(np.uint8)
     return m
 

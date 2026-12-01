@@ -24,7 +24,7 @@ from app.ai.background import (
 from app.ai.branding import clean_branding_and_text, suppress_branding_on_image
 from app.ai.contour import ContourSet, extract_contours
 from app.ai.errors import PipelineError
-from app.ai.hand_removal import exclude_hands_from_mask
+from app.ai.hand_removal import detect_skin_pixels, exclude_hands_from_mask, exclude_hands_with_mask
 from app.ai.imaging import encode_png, load_image, scale_box
 from app.ai.localization import gap_for, localize_product
 from app.ai.mask_validation import assess_border_cropping, choose_mask, clean_mask, evaluate_mask
@@ -109,12 +109,11 @@ def extract_photo_edges(
         edges_weak = cv2.Canny(blurred, int(max(15.0, low_t * 0.6)), int(low_t), L2gradient=True)
     else:
         # Clean, consistent extraction for molded/machined products across all 7 views
-        s_val = float(smoothing_strength if smoothing_strength is not None else 45.0)
-        low_t = float(edge_low if edge_low is not None else 26.0)
-        high_t = float(edge_high if edge_high is not None else 78.0)
-        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
-        enhanced = clahe.apply(gray)
-        blurred = cv2.bilateralFilter(enhanced, d=7, sigmaColor=s_val, sigmaSpace=s_val)
+        s_val = float(smoothing_strength if smoothing_strength is not None else 28.0)
+        low_t = float(edge_low if edge_low is not None else 20.0)
+        high_t = float(edge_high if edge_high is not None else 62.0)
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(10, 10)).apply(gray)
+        blurred = cv2.bilateralFilter(clahe, d=7, sigmaColor=s_val, sigmaSpace=24.0)
         raw_edges = cv2.Canny(blurred, int(low_t), int(high_t), L2gradient=True)
         k_heal = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         photo_edges = cv2.morphologyEx(raw_edges, cv2.MORPH_CLOSE, k_heal)
@@ -186,8 +185,252 @@ def _extract_clustered_perforations(
     return out
 
 
+def _zhang_suen_thin(src: np.ndarray) -> np.ndarray:
+    """Fast 8-connected Zhang-Suen skeletonization for structured lattice ribs."""
+    try:
+        return cv2.ximgproc.thinning(src)
+    except AttributeError:
+        pass
+    bw = (src > 0).astype(np.uint8)
+    changing = True
+    it = 0
+    while changing and it < 12:
+        changing = False
+        it += 1
+        for step in (0, 1):
+            p2 = np.roll(bw, 1, axis=0)
+            p3 = np.roll(p2, -1, axis=1)
+            p4 = np.roll(bw, -1, axis=1)
+            p5 = np.roll(p4, -1, axis=0)
+            p6 = np.roll(bw, -1, axis=0)
+            p7 = np.roll(p6, 1, axis=1)
+            p8 = np.roll(bw, 1, axis=1)
+            p9 = np.roll(p2, 1, axis=1)
+            trans = (
+                ((p2 == 0) & (p3 == 1)).astype(np.uint8)
+                + ((p3 == 0) & (p4 == 1)).astype(np.uint8)
+                + ((p4 == 0) & (p5 == 1)).astype(np.uint8)
+                + ((p5 == 0) & (p6 == 1)).astype(np.uint8)
+                + ((p6 == 0) & (p7 == 1)).astype(np.uint8)
+                + ((p7 == 0) & (p8 == 1)).astype(np.uint8)
+                + ((p8 == 0) & (p9 == 1)).astype(np.uint8)
+                + ((p9 == 0) & (p2 == 1)).astype(np.uint8)
+            )
+            nbrs = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+            m1 = (p2 * p4 * p6 == 0) if step == 0 else (p2 * p4 * p8 == 0)
+            m2 = (p4 * p6 * p8 == 0) if step == 0 else (p2 * p6 * p8 == 0)
+            cond = (bw == 1) & (trans == 1) & (nbrs >= 2) & (nbrs <= 6) & m1 & m2
+            cond[0, :] = cond[-1, :] = cond[:, 0] = cond[:, -1] = False
+            if np.any(cond):
+                bw[cond] = 0
+                changing = True
+    return (bw * 255).astype(np.uint8)
+
+
+def _extract_repeating_mesh(
+    gray: np.ndarray, mask_clean: np.ndarray, exclude_mask: np.ndarray
+) -> tuple[list[np.ndarray], np.ndarray]:
+    """Detect structured repeating mesh/filter screens on main base discs and vectorize collar + lattice ribs."""
+    h, w = gray.shape
+    min_side = min(h, w)
+    if min_side < 250 or not mask_clean.any():
+        return [], np.zeros_like(gray)
+
+    # Strip thin handles/spouts with morphological circular opening so mesh cluster stays strictly inside base body
+    k_body = max(31, int(0.28 * min_side) | 1)
+    base_disk = cv2.morphologyEx(
+        mask_clean, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_body, k_body))
+    )
+    if not base_disk.any():
+        return [], np.zeros_like(gray)
+    roi = cv2.erode(base_disk, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    if exclude_mask.any():
+        roi[exclude_mask > 0] = 0
+    if np.count_nonzero(roi) < 0.04 * h * w:
+        return [], np.zeros_like(gray)
+
+    er = cv2.erode(mask_clean, np.ones((3, 3), np.uint8), iterations=4)
+    rim = (er > 0) & (roi == 0)
+    fill_v = int(np.median(gray[rim])) if rim.any() else int(np.median(gray[roi > 0]))
+    g_iso = np.full_like(gray, fill_v)
+    g_iso[er > 0] = gray[er > 0]
+
+    clahe = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(12, 12)).apply(g_iso)
+    g_sm = cv2.GaussianBlur(clahe, (3, 3), 0.7)
+    k_bg = max(21, int(min_side / 28) | 1)
+    loc_bg = cv2.GaussianBlur(g_sm, (k_bg, k_bg), 0)
+    valley = np.clip(loc_bg.astype(np.int16) - g_sm.astype(np.int16), 0, 255).astype(np.uint8)
+    valley_roi = cv2.bitwise_and(valley, valley, mask=roi)
+    loc_bg_raw = cv2.GaussianBlur(g_iso, (k_bg, k_bg), 0)
+    valley_raw = np.clip(
+        loc_bg_raw.astype(np.int16) - cv2.GaussianBlur(g_iso, (3, 3), 0.7).astype(np.int16), 0, 255
+    )
+
+    cand = np.where((valley_roi >= 7) & (valley_raw >= 1) & (roi > 0), 255, 0).astype(np.uint8)
+    cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3)))
+    cnts, _ = cv2.findContours(cand, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+
+    min_area = max(14.0, 0.000018 * h * w)
+    max_area = max(500.0, 0.003 * h * w)
+    cells = []
+    for c in cnts:
+        a = float(cv2.contourArea(c))
+        if not (min_area <= a <= max_area):
+            continue
+        x, y, bw_c, bh_c = cv2.boundingRect(c)
+        ar = bw_c / max(1, bh_c)
+        ha = float(cv2.contourArea(cv2.convexHull(c)))
+        if not (0.35 <= ar <= 2.8) or ha <= 0 or (a / ha) < 0.58:
+            continue
+        m_mom = cv2.moments(c)
+        cx = m_mom["m10"] / m_mom["m00"] if m_mom["m00"] > 0 else x + bw_c / 2.0
+        cy = m_mom["m01"] / m_mom["m00"] if m_mom["m00"] > 0 else y + bh_c / 2.0
+        cells.append({"cnt": c, "area": a, "cx": float(cx), "cy": float(cy)})
+
+    if len(cells) < 20:
+        return [], np.zeros_like(gray)
+
+    med_area = float(np.median([c["area"] for c in cells]))
+    consistent = [c for c in cells if 0.25 <= (c["area"] / max(1.0, med_area)) <= 3.8]
+    if len(consistent) < 20:
+        return [], np.zeros_like(gray)
+
+    pts_xy = np.array([[c["cx"], c["cy"]] for c in consistent], dtype=np.float32)
+    radius = 0.065 * max(h, w)
+    cluster_cells = []
+    for idx, cell in enumerate(consistent):
+        dists = np.linalg.norm(pts_xy - pts_xy[idx], axis=1)
+        if int(np.sum((dists > 0) & (dists <= radius))) >= 4:
+            cluster_cells.append(cell)
+
+    if len(cluster_cells) < 45:
+        return [], np.zeros_like(gray)
+
+    hull = cv2.convexHull(np.vstack([c["cnt"].reshape(-1, 2) for c in cluster_cells]))
+    hull_area = float(cv2.contourArea(hull))
+    fill_ratio = sum(c["area"] for c in cluster_cells) / max(1.0, hull_area)
+    if hull_area < 0.04 * h * w or fill_ratio < 0.035:
+        return [], np.zeros_like(gray)
+    mesh_mask = np.zeros_like(gray)
+    out_cnts: list[np.ndarray] = []
+
+    if len(hull) >= 5:
+        (ecx, ecy), (ew, eh), eang = cv2.fitEllipse(hull)
+        # Keep fitted collar strictly inside base_disk roi (clean uniform border around outer cup circle)
+        inner_box = ((float(ecx), float(ecy)), (float(ew + 2.0), float(eh + 2.0)), float(eang))
+        cv2.ellipse(mesh_mask, inner_box, 255, -1)
+        mesh_mask = cv2.bitwise_and(mesh_mask, roi)
+        collar_cnts, _ = cv2.findContours(mesh_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if collar_cnts:
+            cc = max(collar_cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float32)
+            clen = float(cv2.arcLength(cc, True))
+            sm_collar = cv2.approxPolyDP(cc, 0.004 * clen, True)
+            out_cnts.append(_chaikin_smooth(sm_collar.reshape(-1, 2).astype(np.float32), iterations=2, closed=True))
+    else:
+        cv2.fillConvexPoly(mesh_mask, hull, 255)
+        mesh_mask = cv2.bitwise_and(mesh_mask, roi)
+
+    if not mesh_mask.any():
+        return [], np.zeros_like(gray)
+
+    ribs = np.where((g_sm.astype(np.int16) - loc_bg.astype(np.int16) >= 1) & (mesh_mask > 0), 255, 0).astype(
+        np.uint8
+    )
+    ribs = cv2.morphologyEx(ribs, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    skel = _zhang_suen_thin(ribs)
+    skel = cv2.bitwise_and(skel, skel, mask=cv2.erode(mesh_mask, np.ones((5, 5), np.uint8)))
+
+    ns, ls, ss, _ = cv2.connectedComponentsWithStats(skel, connectivity=8)
+    skel_clean = np.zeros_like(skel)
+    for i in range(1, ns):
+        if ss[i, cv2.CC_STAT_AREA] >= 12:
+            skel_clean[ls == i] = 255
+
+    skel_cnts, _ = cv2.findContours(skel_clean, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+    for sc in skel_cnts:
+        if cv2.arcLength(sc, False) < 16.0:
+            continue
+        pts_s = sc.reshape(-1, 2).astype(np.float32)
+        sm = cv2.approxPolyDP(pts_s, 1.8, False).reshape(-1, 2).astype(np.float32)
+        if len(sm) >= 2:
+            out_cnts.append(sm)
+
+    return out_cnts, mesh_mask
+
+
+def _bridge_adjacent_attachments(
+    bgr: np.ndarray, mask: np.ndarray, alpha: np.ndarray | None = None
+) -> np.ndarray:
+    """Bridge narrow low-confidence creases between the main body and adjacent protruding parts (handles/spouts)."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 2:
+        return mask
+    h, w = mask.shape
+    diag = float(np.hypot(h, w))
+    areas = [stats[i, cv2.CC_STAT_AREA] for i in range(1, n)]
+    main_idx = 1 + int(np.argmax(areas))
+    mx0, my0, mbw, mbh, _ = stats[main_idx]
+    mx1, my1 = mx0 + mbw, my0 + mbh
+    main_m = np.where(labels == main_idx, 255, 0).astype(np.uint8)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
+
+    out = mask.copy()
+    added_any = False
+    for i in range(1, n):
+        if i == main_idx:
+            continue
+        x0, y0, bw, bh, area = stats[i]
+        x1, y1 = x0 + bw, y0 + bh
+        if area < 0.015 * max(areas):
+            continue
+        dx = max(mx0 - x1, x0 - mx1, 0)
+        dy = max(my0 - y1, y0 - my1, 0)
+        gap_d = float(np.hypot(dx, dy))
+        if gap_d > 0.055 * diag:
+            continue
+        adj_m = np.where(labels == i, 255, 0).astype(np.uint8)
+        dil_k = max(35, int(gap_d * 2.8) | 1)
+        ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k))
+        corridor = (cv2.dilate(main_m, ker) > 0) & (cv2.dilate(adj_m, ker) > 0) & (out == 0)
+        if not corridor.any():
+            continue
+
+        near_main = (cv2.dilate(corridor.astype(np.uint8), np.ones((21, 21), np.uint8)) > 0) & (main_m > 0)
+        near_adj = (cv2.dilate(corridor.astype(np.uint8), np.ones((21, 21), np.uint8)) > 0) & (adj_m > 0)
+        if not near_main.any() or not near_adj.any():
+            continue
+        m_ref = np.median(lab[near_main], axis=0)
+        a_ref = np.median(lab[near_adj], axis=0)
+        c_lab = lab[corridor]
+        d_adj = np.linalg.norm(c_lab - a_ref, axis=1)
+        d_main = np.linalg.norm(c_lab - m_ref, axis=1)
+        match = (d_adj < 30.0) | (d_main < 30.0)
+        if alpha is not None and alpha.shape == mask.shape:
+            c_alpha = alpha[corridor]
+            match = (match & (c_alpha >= 3)) | (c_alpha >= 20)
+
+        bridge_mask = np.zeros_like(out)
+        ys, xs = np.nonzero(corridor)
+        bridge_mask[ys[match], xs[match]] = 255
+        bridge_mask = cv2.morphologyEx(bridge_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        bridge_mask = cv2.morphologyEx(bridge_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+        touches_main = cv2.dilate(main_m, np.ones((9, 9), np.uint8)) > 0
+        touches_adj = cv2.dilate(adj_m, np.ones((9, 9), np.uint8)) > 0
+        nb, lb, _, _ = cv2.connectedComponentsWithStats(bridge_mask, connectivity=8)
+        for bi in range(1, nb):
+            b_comp = lb == bi
+            if np.any(b_comp & touches_main) and np.any(b_comp & touches_adj):
+                out[b_comp] = 255
+                added_any = True
+
+    if added_any:
+        out = cv2.morphologyEx(out, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    return out
+
+
 def _trim_background_rim_halo(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Trim narrow 2-5px background color bleed clinging to the outer rim of a mask."""
+    """Trim narrow background color bleed clinging to the outer rim of a mask against high-contrast backgrounds."""
     h, w = mask.shape
     ring = max(4, int(0.03 * min(h, w)))
     border = np.ones((h, w), dtype=bool)
@@ -200,7 +443,8 @@ def _trim_background_rim_halo(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
     border_lab = np.median(lab[border], axis=0)
     core_lab = np.median(lab[core > 0], axis=0)
-    if float(np.linalg.norm(core_lab - border_lab)) < 25.0:
+    # Skip unless background and product have high contrast so smooth neutral edges never develop zipper teeth
+    if float(np.linalg.norm(core_lab - border_lab)) < 48.0:
         return mask
 
     rim = (mask > 0) & (core == 0)
@@ -210,15 +454,20 @@ def _trim_background_rim_halo(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
     rim_lab = lab[rim]
     d_bg = np.linalg.norm(rim_lab - border_lab, axis=1)
     d_core = np.linalg.norm(rim_lab - core_lab, axis=1)
-    # Only strip pixels that actually match the background color (never dark stickers on light bodies)
-    halo = (d_bg < 22.0) & (d_bg + 12.0 < d_core)
+    # Only strip coherent outer halo regions matching background closely, never isolated single-pixel bites
+    halo = (d_bg < 13.0) & (d_bg + 24.0 < d_core)
     if not halo.any():
         return mask
 
-    trimmed = mask.copy()
+    halo_mask = np.zeros_like(mask)
     ys, xs = np.nonzero(rim)
-    trimmed[ys[halo], xs[halo]] = 0
-    trimmed = cv2.morphologyEx(trimmed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    halo_mask[ys[halo], xs[halo]] = 255
+    halo_mask = cv2.morphologyEx(halo_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    if not halo_mask.any():
+        return mask
+
+    trimmed = cv2.bitwise_and(mask, cv2.bitwise_not(halo_mask))
+    trimmed = cv2.morphologyEx(trimmed, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     return trimmed if trimmed.any() else mask
 
 
@@ -228,6 +477,7 @@ def _filter_internal_contours(
     shape: tuple[int, int],
     min_cnt_len: float,
     suppress_tex: bool,
+    raw_gray: np.ndarray | None = None,
 ) -> list[np.ndarray]:
     """Filter noise specks and shading ticks while keeping structural seams and perforation clusters."""
     h, w = shape
@@ -235,11 +485,19 @@ def _filter_internal_contours(
     long_thresh = max(min_cnt_len, 0.022 * min_side)
     if suppress_tex:
         long_thresh = max(long_thresh, 0.04 * min_side)
-    loop_min_len = max(10.0, 0.008 * min_side)
+    loop_min_len = max(14.0, 0.012 * min_side)
 
     gx = cv2.Sobel(smoothed_gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(smoothed_gray, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = cv2.magnitude(gx, gy)
+
+    if raw_gray is not None:
+        raw_blur = cv2.bilateralFilter(raw_gray, d=5, sigmaColor=18.0, sigmaSpace=14.0)
+        rx = cv2.Sobel(raw_blur, cv2.CV_32F, 1, 0, ksize=3)
+        ry = cv2.Sobel(raw_blur, cv2.CV_32F, 0, 1, ksize=3)
+        raw_grad = cv2.magnitude(rx, ry)
+    else:
+        raw_grad = None
 
     candidates: list[dict] = []
     loop_entries: list[dict] = []
@@ -254,13 +512,19 @@ def _filter_internal_contours(
         ys_p = np.clip(pts_xy[:, 1], 0, h - 1)
         xs_p = np.clip(pts_xy[:, 0], 0, w - 1)
         mean_grad = float(grad_mag[ys_p, xs_p].mean())
+        mean_raw = float(raw_grad[ys_p, xs_p].mean()) if raw_grad is not None else mean_grad
 
         is_loop = dist_ends <= 8.0 and len(c) >= 5 and bw_c >= 4 and bh_c >= 4 and length >= loop_min_len
         diag = float(np.hypot(bw_c, bh_c))
-        # Reject chaotic wandering noise/texture scribbles (perimeter >> bbox diagonal)
-        if length > 3.2 * max(diag, 1.0):
+        tortuosity = length / max(diag, 1.0)
+        # Reject chaotic wandering low-contrast texture scribbles while preserving crisp geometric sub-assemblies
+        if tortuosity > 10.0:
             continue
-        if suppress_tex and (not is_loop) and (length > 2.6 * max(diag, 1.0)):
+        if tortuosity > 3.2 and mean_raw < 13.0:
+            continue
+        if (not is_loop) and raw_grad is not None and tortuosity > 2.4 and mean_raw < 11.5:
+            continue
+        if suppress_tex and (not is_loop) and (tortuosity > 2.6 and mean_raw < 14.0):
             continue
 
         entry = {
@@ -272,6 +536,7 @@ def _filter_internal_contours(
             "cy": y_c + bh_c / 2.0,
             "area": max(1.0, float(bw_c * bh_c)),
             "mean_grad": mean_grad,
+            "mean_raw": mean_raw,
             "is_loop": is_loop,
             "keep": False,
         }
@@ -282,8 +547,8 @@ def _filter_internal_contours(
     # Identify clustered perforation loops (e.g., strainer holes, vent grids) vs isolated noise specks
     cluster_radius = 0.16 * max(h, w)
     for le in loop_entries:
-        min_iso_len = max(48.0, 0.045 * min_side) if suppress_tex else max(36.0, 0.032 * min_side)
-        if le["length"] >= min_iso_len and le["mean_grad"] >= 18.0:
+        min_iso_len = max(56.0, 0.065 * min_side) if suppress_tex else max(48.0, 0.055 * min_side)
+        if le["length"] >= min_iso_len and le["mean_grad"] >= 18.0 and le["mean_raw"] >= 6.5:
             le["keep"] = True
             continue
         if suppress_tex:
@@ -313,7 +578,9 @@ def _filter_internal_contours(
             if max(entry["bw"], entry["bh"]) < max(6, int(0.008 * min_side)):
                 continue
             # Suppress faint short shading ticks while preserving crisp structural seams
-            if entry["length"] < 0.08 * min_side and entry["mean_grad"] < 22.0:
+            if entry["length"] < 0.08 * min_side and entry["mean_grad"] < 20.0:
+                continue
+            if raw_grad is not None and entry["mean_raw"] < 6.0 and entry["length"] < 0.12 * min_side:
                 continue
             if suppress_tex and entry["length"] < 0.06 * min_side:
                 continue
@@ -325,14 +592,14 @@ def _filter_internal_contours(
         c = entry["c"]
         length = entry["length"]
         is_loop = entry["is_loop"]
-        eps_int = (0.0025 if not is_loop else 0.0018) * length
+        eps_int = (0.0045 if not is_loop else 0.0025) * length
         if is_loop:
             c_closed = np.vstack([c, c[0:1]])
             sm = cv2.approxPolyDP(c_closed.astype(np.float32), eps_int, True)
             smoothed_c = _chaikin_smooth(sm.reshape(-1, 2).astype(np.float32), iterations=2, closed=True)
         else:
             sm = cv2.approxPolyDP(c.astype(np.float32), eps_int, False)
-            smoothed_c = _chaikin_smooth(sm.reshape(-1, 2).astype(np.float32), iterations=1, closed=False)
+            smoothed_c = _chaikin_smooth(sm.reshape(-1, 2).astype(np.float32), iterations=2, closed=False)
 
         pts = smoothed_c.reshape(-1, 2).astype(np.float32)
         if len(pts) >= 2:
@@ -411,8 +678,14 @@ def run_pipeline(
     bg_method = getattr(remover, "last_method", "prior_alpha" if loaded.has_transparency else "classical")
     bg_fallback = bool(getattr(remover, "fallback_used", False))
     hand_removed = False
-    if not loaded.has_transparency:
-        foreground, hand_removed = exclude_hands_from_mask(bgr, foreground)
+    hand_mask = np.zeros(bgr.shape[:2], np.uint8)
+    foreground, hand_removed, hand_mask = exclude_hands_with_mask(
+        bgr, foreground, allow_periphery=loaded.has_transparency
+    )
+    if bg_method == "rembg" and not loaded.has_transparency:
+        foreground = _bridge_adjacent_attachments(
+            bgr, foreground, alpha=getattr(remover, "last_alpha", None)
+        )
 
     stage("localization")
     loc = localize_product(foreground)
@@ -493,7 +766,31 @@ def run_pipeline(
     keep_region = cv2.dilate(mask_clean, np.ones((3, 3), np.uint8), iterations=1) > 0
     bgr_isolated[keep_region] = bgr[keep_region]
 
-    bgr_clean, branding_mask, branding_regions = suppress_branding_on_image(bgr_isolated, mask_clean)
+    # Suppress residual skin/fingernail texture inside healed hand-occlusion zones BEFORE branding detection
+    hand_suppress = np.zeros_like(mask_clean)
+    if hand_removed and hand_mask.any():
+        skin_inside = cv2.bitwise_and(detect_skin_pixels(bgr_isolated), mask_clean)
+        hand_overlap = cv2.dilate(hand_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+        hand_suppress = cv2.bitwise_and(skin_inside, hand_overlap)
+        lab_iso = cv2.cvtColor(bgr_isolated, cv2.COLOR_BGR2Lab)
+        dark_crevice = np.where(
+            (hand_overlap > 0) & (mask_clean > 0) & (lab_iso[:, :, 0] < 145) & (lab_iso[:, :, 1] >= 129),
+            255,
+            0,
+        ).astype(np.uint8)
+        hand_suppress = cv2.bitwise_or(hand_suppress, dark_crevice)
+        if hand_suppress.any():
+            hand_suppress = cv2.dilate(hand_suppress, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            bgr_isolated = cv2.inpaint(bgr_isolated, hand_suppress, 5, cv2.INPAINT_TELEA)
+
+    # Protect knob/rim areas adjacent to an excluded hand from false dark-sticker detections
+    if hand_removed and hand_mask.any():
+        hand_excl = cv2.dilate(hand_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (55, 55)))
+        mask_for_brand = cv2.bitwise_and(mask_clean, cv2.bitwise_not(hand_excl))
+    else:
+        mask_for_brand = mask_clean
+
+    bgr_clean, branding_mask, branding_regions = suppress_branding_on_image(bgr_isolated, mask_for_brand)
 
     photo_edges, gray, smoothed, edges_weak, low_t, high_t, is_textured = extract_photo_edges(
         bgr_clean,
@@ -505,11 +802,24 @@ def run_pipeline(
     )
     if branding_mask.any():
         photo_edges[branding_mask > 0] = 0
+    if hand_suppress.any():
+        photo_edges[hand_suppress > 0] = 0
 
     # Restrict photo edges strictly inside the interior of the validated product mask
-    erode_iters = max(2, round(min(h, w) / 150)) if min(h, w) >= 600 else 2
+    erode_iters = max(3, round(min(h, w) / 110)) if min(h, w) >= 600 else 2
     eroded_mask = cv2.erode(mask_clean, np.ones((3, 3), np.uint8), iterations=erode_iters)
     internal_edges = cv2.bitwise_and(photo_edges, photo_edges, mask=eroded_mask)
+
+    exclude_internal = cv2.bitwise_or(branding_mask, hand_suppress)
+    mesh_contours, mesh_zone = (
+        _extract_repeating_mesh(gray, mask_clean, exclude_internal)
+        if not (texture_suppression or is_textured)
+        else ([], np.zeros_like(eroded_mask))
+    )
+    if mesh_zone.any():
+        # Suppress cluttered raw Canny inside the dense mesh grid while preserving handle/collar Canny outside
+        inner_mesh = cv2.erode(mesh_zone, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        internal_edges[inner_mesh > 0] = 0
 
     min_area = 8 if is_textured else 5
 
@@ -538,11 +848,13 @@ def run_pipeline(
     min_cnt_len = float(min_contour_length if min_contour_length is not None else default_len)
     suppress_tex = bool(texture_suppression or getattr(settings, "texture_suppression", False) or is_textured or heavy_texture)
     internal_contours = _filter_internal_contours(
-        raw_int_cnts, smoothed, (h, w), min_cnt_len=min_cnt_len, suppress_tex=suppress_tex
+        raw_int_cnts, smoothed, (h, w), min_cnt_len=min_cnt_len, suppress_tex=suppress_tex, raw_gray=gray
     )
-    if not suppress_tex and not is_textured:
+    if mesh_contours:
+        internal_contours.extend(mesh_contours)
+    elif not suppress_tex and not is_textured:
         # Recover any faint clustered perforations (e.g. soft-focus strainer holes) without duplicating existing ones
-        perf_holes = _extract_clustered_perforations(gray, eroded_mask, branding_mask)
+        perf_holes = _extract_clustered_perforations(gray, eroded_mask, exclude_internal)
         if perf_holes:
             existing_centers = [c.mean(axis=0) for c in internal_contours if len(c) > 0]
             min_dist = max(8.0, 0.012 * min(h, w))
@@ -627,9 +939,15 @@ def run_pipeline(
     view_warnings = validate_view_geometry(view_type, contours, (w, h))
     cropped_edges = assess_border_cropping(mask_clean)
 
-    # Measure short disconnected fragments inside internal contours
-    short_fragments = sum(1 for c in contours.internal if float(cv2.arcLength(c, False)) < 18.0)
-    frag_ratio = round(short_fragments / max(1, len(contours.internal)), 4)
+    # Measure short disconnected fragments inside non-mesh internal contours
+    mesh_count = len(mesh_contours) if mesh_contours else 0
+    non_mesh_internal = (
+        contours.internal[: max(0, len(contours.internal) - mesh_count)]
+        if mesh_count > 0
+        else contours.internal
+    )
+    short_fragments = sum(1 for c in non_mesh_internal if float(cv2.arcLength(c, False)) < 18.0)
+    frag_ratio = round(short_fragments / max(1, len(non_mesh_internal)), 4)
 
     quality_warnings: list[str] = list(branding_warnings) + list(view_warnings)
     chosen_report = next((r for r in reports if r.name == chosen), None)
@@ -657,6 +975,23 @@ def run_pipeline(
         quality_warnings.append(
             f"Excessive fragmented internal noise detected ({short_fragments} short fragments); inspect detail quality."
         )
+    fg_area_ratio = float(np.count_nonzero(mask_clean)) / max(1, mask_clean.size)
+    if min(h, w) >= 300 and fg_area_ratio < 0.015:
+        quality_warnings.append(
+            "Extracted product silhouette is unusually small or incomplete; check background isolation."
+        )
+    if has_internal_active and min(h, w) >= 300 and eroded_mask.any() and not is_textured:
+        # Flag if the photo clearly has strong interior seams/mesh in raw gray that were lost completely
+        raw_gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        raw_gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        raw_mag = cv2.magnitude(raw_gx, raw_gy)
+        strong_int_px = int(np.count_nonzero((raw_mag >= 35.0) & (eroded_mask > 0) & (exclude_internal == 0)))
+        er_area = max(1, int(np.count_nonzero(eroded_mask)))
+        int_total_len = sum(float(cv2.arcLength(c, False)) for c in contours.internal)
+        if strong_int_px >= max(180, int(0.010 * er_area)) and len(contours.internal) <= 1 and int_total_len < 0.04 * min(h, w):
+            quality_warnings.append(
+                "Strong interior photo structure was not captured in extracted contours; review or adjust edge sensitivity."
+            )
     if drawing_report.get("ink_fraction", 0.0) < 0.0012:
         quality_warnings.append("Generated drawing has very low contour completeness; inspect product outline.")
 

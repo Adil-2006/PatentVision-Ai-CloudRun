@@ -77,14 +77,24 @@ def select_product_components(mask: np.ndarray, gap_px: int, min_group_ratio: fl
     keep = np.zeros(n, dtype=bool)
     keep[main] = True
     for i in range(1, n):
-        if i == main or stats[i, cv2.CC_STAT_AREA] < min_group_ratio * areas.max():
+        if i == main:
             continue
         x0, y0 = stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP]
-        x1, y1 = x0 + stats[i, cv2.CC_STAT_WIDTH], y0 + stats[i, cv2.CC_STAT_HEIGHT]
+        bw_i, bh_i = stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]
+        x1, y1 = x0 + bw_i, y0 + bh_i
+        area_i = float(stats[i, cv2.CC_STAT_AREA])
         dx = max(mx0 - x1, x0 - mx1, 0)
         dy = max(my0 - y1, y0 - my1, 0)
-        if np.hypot(dx, dy) <= max_dist:
+        dist = float(np.hypot(dx, dy))
+        touches_img_border = (x0 <= 2) or (y0 <= 2) or (x1 >= w - 2) or (y1 >= h - 2)
+        if area_i >= min_group_ratio * areas.max() and dist <= max_dist:
             keep[i] = True
+        elif (not touches_img_border) and area_i >= 0.015 * areas.max() and dist <= 0.055 * diag:
+            # Keep adjacent attached components (handles, spouts, knobs) that align with the main product bbox
+            ov_y = max(0, min(y1, my1) - max(y0, my0)) / max(1.0, float(bh_i))
+            ov_x = max(0, min(x1, mx1) - max(x0, mx0)) / max(1.0, float(bw_i))
+            if ov_y >= 0.45 or ov_x >= 0.45:
+                keep[i] = True
     return np.where(keep[labels] & (mask > 0), 255, 0).astype(np.uint8)
 
 

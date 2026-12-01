@@ -192,6 +192,7 @@ class RembgBackgroundRemover:
         self._lock = threading.Lock()
         self.last_method = "rembg"
         self.fallback_used = False
+        self.last_alpha: np.ndarray | None = None
 
     def _get_session(self):
         with self._lock:
@@ -201,6 +202,7 @@ class RembgBackgroundRemover:
 
     def remove(self, bgr: np.ndarray, prior_mask: np.ndarray | None = None) -> np.ndarray:
         self.fallback_used = False
+        self.last_alpha = None
         if prior_mask is not None:
             self.last_method = "prior_alpha"
             return to_binary(prior_mask)
@@ -211,9 +213,10 @@ class RembgBackgroundRemover:
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             output = rembg.remove(rgb, session=session)
             alpha = output[:, :, 3]
+            self.last_alpha = alpha
             binary_mask = _hysteresis_alpha_mask(alpha)
 
-            # Keep primary components and drop small stray noise blobs (< 5% of primary)
+            # Keep primary components and drop tiny stray noise blobs (< 1.5% of primary)
             num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
                 binary_mask, connectivity=8
             )
@@ -222,7 +225,7 @@ class RembgBackgroundRemover:
                 keep = [
                     i
                     for i in range(1, num_labels)
-                    if stats[i, cv2.CC_STAT_AREA] >= 0.05 * max_area
+                    if stats[i, cv2.CC_STAT_AREA] >= 0.015 * max_area
                 ]
                 clean_m = np.zeros_like(binary_mask)
                 clean_m[np.isin(labels, keep)] = 255

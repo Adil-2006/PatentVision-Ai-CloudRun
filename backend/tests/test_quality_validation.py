@@ -122,3 +122,66 @@ def test_bottom_view_preserves_internal_geometry():
 
     out = run_pipeline(data, get_settings(), view_type="Bottom")
     assert out.metrics["internal_lines"] >= 1
+
+
+def test_attached_side_handle_preserved_below_ten_percent_ratio():
+    from app.ai.masks import select_product_components
+
+    mask = np.zeros((500, 500), dtype=np.uint8)
+    cv2.rectangle(mask, (100, 100), (260, 400), 255, -1)  # cup body: area 48,000
+    cv2.rectangle(mask, (286, 150), (326, 225), 255, -1)  # handle bar: ~6% area, 26px gap
+    cv2.circle(mask, (470, 30), 6, 255, -1)  # far corner speck
+
+    out = select_product_components(mask, gap_px=15)
+    assert (out[155:220, 290:320] > 0).mean() > 0.90
+    assert (out[20:40, 460:480] > 0).mean() == 0.0
+
+
+def test_precutout_transparent_png_strips_clinging_hand():
+    bgra = np.zeros((400, 400, 4), dtype=np.uint8)
+    # White/cream cup cutout centered
+    cv2.rectangle(bgra, (90, 90), (240, 320), (235, 238, 240, 255), -1)
+    # Peripheral skin finger clinging on right rim of cutout
+    cv2.rectangle(bgra, (240, 130), (320, 200), (88, 128, 188, 255), -1)
+    ok, buf = cv2.imencode(".png", bgra)
+    assert ok
+
+    out = run_pipeline(buf.tobytes(), get_settings(), view_type="Perspective")
+    assert out.metrics["hand_removed"] is True
+    out_mask = cv2.imdecode(np.frombuffer(out.mask, np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert (out_mask[110:300, 110:220] > 0).mean() > 0.90
+    assert (out_mask[140:190, 275:315] > 0).mean() < 0.05
+
+
+def test_repeating_mesh_extracted_and_not_flagged_as_noise():
+    img = np.full((500, 500, 3), 185, dtype=np.uint8)
+    cv2.circle(img, (250, 250), 190, (228, 228, 228), -1)
+    # Dense periodic cross-hatched mesh inside inner disc
+    for offset in range(-140, 141, 20):
+        cv2.line(img, (250 + offset, 120), (250 + offset, 380), (175, 175, 175), 4)
+        cv2.line(img, (120, 250 + offset), (380, 250 + offset), (175, 175, 175), 4)
+    # Clip grid cleanly inside inner radius 135
+    y_idx, x_idx = np.ogrid[:500, :500]
+    outside_collar = (x_idx - 250) ** 2 + (y_idx - 250) ** 2 > 135 ** 2
+    img[outside_collar & (((x_idx - 250) ** 2 + (y_idx - 250) ** 2) <= 190 ** 2)] = (228, 228, 228)
+    data = synthetic.encode(img)
+
+    out = run_pipeline(data, get_settings(), view_type="Bottom")
+    assert out.metrics["internal_lines"] >= 20
+    assert out.metrics["quality_status"] == "passed"
+
+
+def test_missing_interior_photo_structure_flags_review_required():
+    img = np.full((420, 420, 3), 245, dtype=np.uint8)
+    cv2.rectangle(img, (60, 60), (360, 360), (225, 225, 225), -1)
+    # High-contrast structural seams inside the product
+    for y in range(120, 300, 35):
+        cv2.line(img, (110, y), (310, y), (130, 130, 130), 4)
+    data = synthetic.encode(img)
+
+    # Raising edge thresholds drops all internal seams while photo has strong interior structure
+    out = run_pipeline(
+        data, get_settings(), view_type="Front", edge_low=2500.0, edge_high=5000.0
+    )
+    assert out.metrics["quality_status"] == "review_required"
+    assert any("interior photo structure" in w.lower() for w in out.metrics["quality_warnings"])
