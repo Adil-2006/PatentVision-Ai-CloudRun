@@ -2,7 +2,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 
 from app.core.database import Base
 
@@ -30,3 +30,57 @@ def test_migration_matches_models_and_downgrades(tmp_path):
 
     command.downgrade(_config(url), "base")
     assert set(inspect(create_engine(url)).get_table_names()) - {"alembic_version"} == set()
+
+
+def test_upgrade_succeeds_when_tables_pre_created_without_alembic_version(tmp_path):
+    url = f"sqlite:///{(tmp_path / 'precreated.db').as_posix()}"
+    engine = create_engine(url)
+    Base.metadata.create_all(engine)
+    engine.dispose()
+
+    # Should detect pre-existing schema and stamp rather than failing with "table users already exists".
+    command.upgrade(_config(url), "head")
+
+    engine = create_engine(url)
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
+    engine.dispose()
+    assert rows == [("0003",)]
+
+
+def test_upgrade_succeeds_with_empty_alembic_version_table(tmp_path):
+    url = f"sqlite:///{(tmp_path / 'empty_ver.db').as_posix()}"
+    engine = create_engine(url)
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
+    engine.dispose()
+
+    command.upgrade(_config(url), "head")
+
+    engine = create_engine(url)
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
+    engine.dispose()
+    assert rows == [("0003",)]
+
+
+def test_upgrade_from_unstamped_0001_applies_remaining_migrations(tmp_path):
+    url = f"sqlite:///{(tmp_path / 'v1.db').as_posix()}"
+    cfg = _config(url)
+    command.upgrade(cfg, "0001")
+
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE alembic_version"))
+    engine.dispose()
+
+    command.upgrade(cfg, "head")
+
+    engine = create_engine(url)
+    insp = inspect(engine)
+    assert set(insp.get_table_names()) - {"alembic_version"} == set(Base.metadata.tables)
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
+    engine.dispose()
+    assert rows == [("0003",)]

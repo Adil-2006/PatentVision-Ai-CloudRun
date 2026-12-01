@@ -66,6 +66,19 @@ npm install
 npm run dev                           # proxies /api/* to http://127.0.0.1:8000
 ```
 
+> **Windows Troubleshooting (`WinError 10013` on port 8000):**
+> If `uvicorn` fails with `[WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions`, another process (such as a previous `uvicorn` instance) is already bound to port `8000`, or Windows has reserved the port:
+> - Check and stop the existing listener in PowerShell:
+>   ```powershell
+>   netstat -ano | findstr :8000
+>   taskkill /PID <PID> /F
+>   ```
+> - Or run the backend on another port (e.g. `8001`) and point the frontend proxy at it:
+>   ```powershell
+>   uvicorn app.main:app --reload --port 8001
+>   # In frontend/.env.local: API_PROXY_TARGET=http://127.0.0.1:8001
+>   ```
+
 ---
 
 ## Docker Build & Local Container Test
