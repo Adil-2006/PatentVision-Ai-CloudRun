@@ -100,8 +100,8 @@ def load_image(data: bytes, max_side: int) -> LoadedImage:
     )
 
 
-def encode_png(img: np.ndarray) -> bytes:
-    ok, buf = cv2.imencode(".png", img)
+def encode_png(img: np.ndarray, compression: int = 1) -> bytes:
+    ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, compression])
     if not ok:
         raise PipelineError("save", "Failed to encode an output image.")
     return buf.tobytes()

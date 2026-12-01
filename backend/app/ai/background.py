@@ -139,9 +139,10 @@ def _low_contrast_white_bg_probe(bgr: np.ndarray, dist: np.ndarray) -> np.ndarra
 def _hysteresis_alpha_mask(alpha: np.ndarray) -> np.ndarray:
     """Binarize a soft alpha matte keeping translucent appendages connected to strong foreground core."""
     core = np.where(alpha >= 110, 255, 0).astype(np.uint8)
-    weak = np.where(alpha >= 10, 255, 0).astype(np.uint8)
+    weak = np.where(alpha >= 45, 255, 0).astype(np.uint8)
     if not core.any():
         core = np.where(alpha >= 30, 255, 0).astype(np.uint8)
+        weak = np.where(alpha >= 15, 255, 0).astype(np.uint8)
     n_w, labels_w, _, _ = cv2.connectedComponentsWithStats(weak, connectivity=8)
     mask = np.zeros_like(core)
     for i in range(1, n_w):

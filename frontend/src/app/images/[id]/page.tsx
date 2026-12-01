@@ -82,7 +82,9 @@ function ImageView({ id }: { id: number }) {
   const action = working ? null : processActionLabel(image.processing_status);
   const version = result?.updated_at;
   const stem = image.original_filename.replace(/\.[^.]+$/, "");
-  const completed = image.processing_status === "Completed" && !working;
+  const completed =
+    (image.processing_status === "Completed" || image.processing_status === "Review required") &&
+    !working;
   const metrics = (result?.metrics ?? {}) as Record<string, unknown>;
   const drawingInfo = metrics.drawing as { width?: number; height?: number } | undefined;
 
@@ -91,7 +93,8 @@ function ImageView({ id }: { id: number }) {
     setWorking(true);
     try {
       const r = await api.processImage(id);
-      toast(r.status === "Completed" ? "success" : "error", r.status === "Completed" ? "Drawing ready." : "Processing failed. See details below.");
+      const ok = r.status === "Completed" || r.status === "Review required";
+      toast(ok ? "success" : "error", ok ? "Drawing ready." : "Processing failed. See details below.");
     } catch (err) {
       setError(err);
     } finally {

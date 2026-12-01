@@ -64,3 +64,61 @@ def test_rembg_background_remover_initialization_and_fallback():
     mask = remover.remove(img)
     assert mask.shape == (100, 100)
     assert mask.dtype == np.uint8
+
+
+def test_hand_exclusion_strips_border_skin_but_keeps_tan_product():
+    from app.ai.hand_removal import exclude_hands_from_mask
+
+    # White cup held by a skin-colored hand entering from the right border
+    bgr = np.full((300, 300, 3), (120, 140, 160), dtype=np.uint8)
+    mask = np.zeros((300, 300), dtype=np.uint8)
+    cv2.rectangle(bgr, (70, 80), (190, 240), (235, 238, 235), -1)
+    cv2.rectangle(mask, (70, 80), (190, 240), 255, -1)
+    # Skin-colored palm/arm touching the right border (BGR: B=90, G=130, R=185)
+    cv2.rectangle(bgr, (190, 90), (300, 220), (90, 130, 185), -1)
+    cv2.rectangle(mask, (190, 90), (300, 220), 255, -1)
+
+    cleaned, removed = exclude_hands_from_mask(bgr, mask)
+    assert removed is True
+    assert (cleaned[100:220, 90:170] > 0).mean() > 0.90
+    assert (cleaned[100:200, 220:295] > 0).mean() < 0.05
+
+    # Whole centered tan/wood product without non-skin core must not be stripped
+    wood_bgr = np.full((300, 300, 3), (40, 40, 40), dtype=np.uint8)
+    wood_mask = np.zeros((300, 300), dtype=np.uint8)
+    cv2.rectangle(wood_bgr, (20, 60), (280, 240), (110, 150, 200), -1)
+    cv2.rectangle(wood_mask, (20, 60), (280, 240), 255, -1)
+    kept, removed_wood = exclude_hands_from_mask(wood_bgr, wood_mask)
+    assert removed_wood is False
+    assert np.count_nonzero(kept) == np.count_nonzero(wood_mask)
+
+
+def test_branding_suppression_inpaints_dark_sticker_with_text():
+    from app.ai.branding import suppress_branding_on_image
+
+    bgr = np.full((360, 360, 3), 240, dtype=np.uint8)
+    mask = np.zeros((360, 360), dtype=np.uint8)
+    cv2.rectangle(bgr, (60, 50), (300, 310), (220, 224, 218), -1)
+    cv2.rectangle(mask, (60, 50), (300, 310), 255, -1)
+    # Dark brown torn-like sticker with bright logo/text inside
+    cv2.rectangle(bgr, (160, 130), (275, 220), (50, 62, 82), -1)
+    cv2.putText(bgr, "LOGO", (170, 185), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (235, 235, 235), 3)
+
+    cleaned, bmask, regions = suppress_branding_on_image(bgr, mask)
+    assert len(regions) >= 1
+    assert bmask[150:200, 180:250].mean() > 200
+    # After inpainting, sticker area should be close to surrounding light cup luminance
+    assert cleaned[150:200, 180:250].mean() > 180
+
+
+def test_bottom_view_preserves_internal_geometry():
+    # Smooth circular product with internal divider seam and clustered holes must retain internal lines in Bottom view
+    img = np.full((400, 400, 3), 180, dtype=np.uint8)
+    cv2.circle(img, (200, 200), 140, (235, 235, 235), -1)
+    cv2.line(img, (100, 140), (300, 140), (150, 150, 150), 4)
+    for cx in (160, 200, 240):
+        cv2.circle(img, (cx, 110), 7, (165, 165, 165), -1)
+    data = synthetic.encode(img)
+
+    out = run_pipeline(data, get_settings(), view_type="Bottom")
+    assert out.metrics["internal_lines"] >= 1

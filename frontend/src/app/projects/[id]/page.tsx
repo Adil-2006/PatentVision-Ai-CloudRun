@@ -526,20 +526,23 @@ function ProjectView({ id }: { id: number }) {
     return error ? <ErrorBanner error={error} /> : <div className="h-40 animate-pulse rounded-2xl bg-slate-200/60" />;
   }
 
+  const isReadyDrawing = (img: ImageItem | null) =>
+    img !== null &&
+    (img.processing_status === "Completed" || img.processing_status === "Review required") &&
+    Boolean(img.result?.urls.drawing);
+
   const uploadedCount = REQUIRED_VIEW_TYPES.filter((v) => views[v] !== null).length;
-  const drawingCount = REQUIRED_VIEW_TYPES.filter(
-    (v) => views[v] !== null && views[v]?.processing_status === "Completed" && Boolean(views[v]?.result?.urls.drawing)
-  ).length;
+  const drawingCount = REQUIRED_VIEW_TYPES.filter((v) => isReadyDrawing(views[v])).length;
   const approvedCount = REQUIRED_VIEW_TYPES.filter(
-    (v) =>
-      views[v] !== null &&
-      views[v]?.approval_status === "approved" &&
-      views[v]?.processing_status === "Completed" &&
-      Boolean(views[v]?.result?.urls.drawing)
+    (v) => isReadyDrawing(views[v]) && views[v]?.approval_status === "approved"
   ).length;
   const allApproved = approvedCount === 7 && uploadedCount === 7 && drawingCount === 7;
   const pendingProcessing = REQUIRED_VIEW_TYPES.map((v) => views[v]).filter(
-    (img): img is ImageItem => img !== null && !busy.has(img.id) && img.processing_status !== "Completed"
+    (img): img is ImageItem =>
+      img !== null &&
+      !busy.has(img.id) &&
+      img.processing_status !== "Completed" &&
+      img.processing_status !== "Review required"
   );
 
   return (
@@ -1339,6 +1342,20 @@ function SlotCard({
               </div>
 
               <div className="flex items-center gap-1.5">
+                {hasDrawing && img?.result?.urls.drawing && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const path = img.result!.urls.drawing!;
+                      const stem = img.original_filename.replace(/\.[^.]+$/, "");
+                      downloadFile(`${path}${path.includes("?") ? "&" : "?"}download=true`, `${stem}_${slot.type}_drawing.png`).catch(() => {});
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    title="Download technical drawing PNG"
+                  >
+                    ⬇ PNG
+                  </button>
+                )}
                 {hasDrawing && (
                   <Link
                     href={`/images/${img.id}`}
