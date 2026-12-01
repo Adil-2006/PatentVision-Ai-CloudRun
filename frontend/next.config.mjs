@@ -3,7 +3,7 @@ const nextConfig = {
   reactStrictMode: true,
   async rewrites() {
     // In local dev, proxy /api/* to the local FastAPI backend (http://127.0.0.1:8000).
-    // In production, proxy to NEXT_PUBLIC_API_URL or API_PROXY_TARGET (Google Cloud Run backend)
+    // In production (Render / Vercel), proxy to NEXT_PUBLIC_API_URL or API_PROXY_TARGET
     // if configured so same-origin /api/* calls also resolve cleanly.
     const rawTarget =
       process.env.NEXT_PUBLIC_API_URL ||

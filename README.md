@@ -101,6 +101,31 @@ curl http://localhost:8080/health
 
 ---
 
+## Render-Only Deployment (Backend + Frontend on Render + Supabase)
+
+You can deploy **both** the FastAPI backend and the Next.js frontend on Render using the root [render.yaml](render.yaml) Blueprint, backed by your Supabase PostgreSQL database and private Supabase Storage bucket.
+
+### 1. Prepare Supabase
+1. In your Supabase Dashboard, create a **private** Storage bucket named `patentvision-files` (**Storage → New bucket**, leave **Public bucket** unchecked).
+2. Copy your **Project URL** (`https://<project-ref>.supabase.co`) from **Project Settings → Data API**.
+3. Copy your **Secret key** (`sb_secret_...`) from **Project Settings → API Keys** (used by the backend as `PV_SUPABASE_SERVICE_KEY`; the `sb_publishable_...` key is not used because all frontend calls go through the FastAPI backend).
+4. Copy your **Postgres Connection String** (`postgresql://...`) from **Connect → Connection string** (use the Session Pooler URI if Render connects over IPv4).
+
+### 2. Deploy the Blueprint on Render
+1. Push this repository (including [render.yaml](render.yaml)) to GitHub.
+2. In the [Render Dashboard](https://dashboard.render.com/), click **New + → Blueprint** and select your repository.
+3. Render detects `render.yaml` and creates two Web Services:
+   - `patentvision-api` (Docker backend using [Dockerfile](Dockerfile))
+   - `patentvision-web` (Node.js Next.js frontend in `frontend/`)
+4. When prompted for the `sync: false` environment variables on `patentvision-api`, enter:
+   - `PV_DATABASE_URL` — your Supabase PostgreSQL connection URI
+   - `PV_SUPABASE_URL` — `https://<project-ref>.supabase.co`
+   - `PV_SUPABASE_SERVICE_KEY` — your `sb_secret_...` key
+5. Click **Apply** and wait for both services to finish building. `NEXT_PUBLIC_API_URL`, `PV_SECRET_KEY`, and `PV_CORS_ORIGIN_REGEX` (`^https://.*\.onrender\.com$`) are wired automatically by `render.yaml`.
+   > **Note on Render Plans:** `render.yaml` defaults to `plan: free` with `PV_MAX_CONCURRENT_JOBS=1` to fit inside 512 MB RAM. Free services spin down after 15 minutes of inactivity (first request takes ~30–60s). For faster inference and 2+ concurrent jobs, upgrade `patentvision-api` to **Standard** (2 GB RAM) and set `PV_MAX_CONCURRENT_JOBS=2`.
+
+---
+
 ## Production Deployment (Google Cloud Run + Supabase + Vercel)
 
 ### 1. Preserve Existing Supabase Database & Storage

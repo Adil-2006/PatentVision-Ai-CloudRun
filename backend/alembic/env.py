@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, inspect, pool, text
 
 from app import models  # noqa: F401  (registers tables on Base.metadata)
 from app.core.config import get_settings
-from app.core.database import Base
+from app.core.database import Base, normalize_url
 
 config = context.config
 if config.config_file_name is not None:
@@ -16,7 +16,7 @@ target_metadata = Base.metadata
 
 def _url() -> str:
     # An explicit sqlalchemy.url (e.g. set by tests) wins over the environment setting.
-    return config.get_main_option("sqlalchemy.url") or get_settings().database_url
+    return normalize_url(config.get_main_option("sqlalchemy.url") or get_settings().database_url)
 
 
 def run_migrations_offline() -> None:

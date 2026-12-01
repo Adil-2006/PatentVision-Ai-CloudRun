@@ -60,10 +60,10 @@ export async function toApiError(res: Response): Promise<ApiError> {
     nextAction = "Please log in again or check your account permissions.";
   } else if (res.status === 502 || res.status === 503 || res.status === 504) {
     message = "PatentVision backend is temporarily unavailable (gateway / cold start in progress).";
-    nextAction = "The Cloud Run container may be starting up. Please wait a few seconds and retry.";
+    nextAction = "The backend service may be waking up. Please wait a few seconds and retry.";
   } else if (res.status >= 500) {
     message = "Internal server error occurred on the backend.";
-    nextAction = "Check the Google Cloud Run backend logs for details.";
+    nextAction = "Check the backend service logs for details.";
   }
 
   return new ApiError(message, res.status, "error", nextAction);
@@ -103,7 +103,7 @@ async function send(path: string, init: RequestInit = {}): Promise<Response> {
         "Request timed out waiting for backend response.",
         408,
         "timeout",
-        "The operation took longer than 120 seconds. If the Cloud Run instance was cold-starting, please retry.",
+        "The operation took longer than 120 seconds. If the backend instance was cold-starting, please retry.",
       );
     }
 
@@ -111,7 +111,7 @@ async function send(path: string, init: RequestInit = {}): Promise<Response> {
       "Cannot reach the PatentVision backend server.",
       0,
       "network",
-      "Ensure the Google Cloud Run backend is running and NEXT_PUBLIC_API_URL is configured properly.",
+      "Ensure the backend service is running and NEXT_PUBLIC_API_URL is configured properly.",
     );
   } finally {
     clearTimeout(timeoutId);

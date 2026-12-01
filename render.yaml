@@ -1,0 +1,57 @@
+# Render Blueprint for Render-only deployment of PatentVision AI
+# Deploys both the FastAPI AI backend (Docker) and Next.js frontend (Node) on Render,
+# connected to your external Supabase PostgreSQL database and private Supabase Storage bucket.
+#
+# Never put real secrets (PV_DATABASE_URL, PV_SUPABASE_SERVICE_KEY) in this file.
+# Variables with `sync: false` are entered securely in the Render Dashboard when creating the Blueprint.
+
+services:
+  - type: web
+    name: patentvision-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free # Upgrade to starter/standard (2 GiB+ RAM) for heavier concurrent AI workloads
+    healthCheckPath: /health
+    envVars:
+      - key: PV_STORAGE_BACKEND
+        value: supabase
+      - key: PV_SUPABASE_BUCKET
+        value: patentvision-files
+      - key: PV_REMBG_MODEL
+        value: u2netp
+      # Keep 1 on 512 MB free/starter plans to avoid OOM; increase to 2 on Standard (2 GiB+) plans
+      - key: PV_MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: PV_CORS_ORIGIN_REGEX
+        value: ^https://.*\.onrender\.com$
+      - key: PV_SECRET_KEY
+        generateValue: true
+      - key: PV_DATABASE_URL
+        sync: false
+      - key: PV_SUPABASE_URL
+        sync: false
+      - key: PV_SUPABASE_SERVICE_KEY
+        sync: false
+
+  - type: web
+    name: patentvision-web
+    runtime: node
+    rootDir: frontend
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    healthCheckPath: /login
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NEXT_PUBLIC_API_URL
+        fromService:
+          type: web
+          name: patentvision-api
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: API_PROXY_TARGET
+        fromService:
+          type: web
+          name: patentvision-api
+          envVarKey: RENDER_EXTERNAL_URL

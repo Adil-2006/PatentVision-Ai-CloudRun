@@ -17,7 +17,15 @@ def test_routes_answer_with_and_without_api_prefix(client, auth):
 
 
 def test_cors_origins_accepts_csv_and_regex(monkeypatch):
+    import re
     from app.core.config import Settings
+
+    monkeypatch.delenv("PV_CORS_ORIGIN_REGEX", raising=False)
+    monkeypatch.delenv("CORS_ORIGIN_REGEX", raising=False)
+    default_regex = Settings().cors_origin_regex
+    assert default_regex is not None
+    assert re.match(default_regex, "https://patentvision-web.onrender.com")
+    assert re.match(default_regex, "https://patentvision-web.vercel.app")
 
     monkeypatch.setenv("PV_CORS_ORIGINS", "https://app.vercel.app/, http://localhost:3000")
     monkeypatch.setenv("PV_CORS_ORIGIN_REGEX", r"^https://.*\.vercel\.app$")
